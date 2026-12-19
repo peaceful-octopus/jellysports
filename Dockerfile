@@ -10,9 +10,14 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /jellysports
-COPY setup.py setup.cfg README.md LICENSE requirements.txt ./
+
+# Dependencies first: this layer only rebuilds when requirements.txt changes, not on every code change.
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY setup.py setup.cfg README.md LICENSE ./
 COPY jellysports ./jellysports
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir --no-deps .
 
 EXPOSE 8099
 # Playlists point at the proxy, so players must be able to reach it: map the port and set

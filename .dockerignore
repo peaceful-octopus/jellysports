@@ -1,0 +1,15 @@
+.git
+.github
+.venv
+.idea
+.vscode
+**/__pycache__
+**/*.py[cod]
+*.egg-info
+build
+dist
+output
+tests
+docker-compose.yml
+Dockerfile
+.dockerignore

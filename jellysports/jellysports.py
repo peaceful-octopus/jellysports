@@ -1,5 +1,6 @@
 import argparse
 import datetime
+import json
 import os
 import sys
 import threading
@@ -30,6 +31,8 @@ RECHECK_INTERVAL = datetime.timedelta(minutes=2)
 # Event images of events that are gone are deleted after this long; the check runs this often.
 IMAGE_RETENTION = datetime.timedelta(days=7)
 CLEANUP_INTERVAL = datetime.timedelta(hours=1)
+# Known events, kept in the output directory so stream URLs given to players survive a restart.
+STATE_FILE = "state.json"
 
 
 def header():
@@ -86,8 +89,56 @@ class Collector:
         self.wake = threading.Event()         # set to end the wait between cycles early
         self.force_listing = False
         self.last_cleanup: Optional[datetime.datetime] = None
+        self.state_path = os.path.join(self.output, STATE_FILE)
         self.listing_status = {"runs": 0, "errors": 0, "last_ok": None, "last_error": None, "last_error_at": None,
                                "last_count": None, "last_matched": None, "last_seconds": None}
+
+    def save_state(self):
+        """Remember the known events on disk so their stream URLs keep working after a restart.
+
+        Jellyfin clients often refresh the guide only about once a day and keep playing the URLs they were given.
+        """
+        if self.args.once:
+            return
+        data = [dict(key=e.key, title=e.title, sport=e.sport, league=e.league, kickoff=e.kickoff.isoformat(),
+                     embed_url=e.embed_url, home=e.home, away=e.away, home_badge=e.home_badge, away_badge=e.away_badge)
+                for e in self.events.values()]
+        tmp = self.state_path + ".tmp"
+        try:
+            os.makedirs(self.output, exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, self.state_path)
+        except OSError as e:
+            p(f"Could not save state: {e}", colours.WARNING, otype.ERROR)
+
+    def load_state(self, now: datetime.datetime):
+        """Register the events saved by a previous run that have not expired, before the first listing."""
+        try:
+            with open(self.state_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as e:
+            p(f"Ignoring unreadable state file: {e}", colours.WARNING, otype.ERROR)
+            return
+        restored = 0
+        for d in data if isinstance(data, list) else []:
+            try:
+                ev = Event(key=d["key"], title=d["title"], sport=d["sport"], league=d["league"],
+                           kickoff=datetime.datetime.fromisoformat(d["kickoff"]), embed_url=d["embed_url"],
+                           home=d.get("home"), away=d.get("away"),
+                           home_badge=d.get("home_badge"), away_badge=d.get("away_badge"))
+                channel = Channel(ev.embed_url)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if now > ev.kickoff + KEEP_AFTER_KICKOFF or ev.key in self.events:
+                continue
+            self.events[ev.key], self.channels[ev.key] = ev, channel
+            self.proxy.register(ev.key, channel)
+            restored += 1
+        if restored:
+            p(f"Restored {restored} event(s) from the previous run", colours.OKGREEN, otype.REGULAR)
 
     def refresh_listing(self, now: datetime.datetime):
         p("COLLECTING EVENT LISTING", colours.HEADER, otype.REGULAR)
@@ -105,6 +156,7 @@ class Collector:
         st.update(last_ok=time.time(), last_count=len(fetched), last_matched=len(found),
                   last_seconds=round(time.monotonic() - began, 1))
         self.last_listing = now
+        added = False
         for ev in found:
             known = self.events.get(ev.key)
             if known:
@@ -113,7 +165,10 @@ class Collector:
             self.events[ev.key] = ev
             self.channels[ev.key] = Channel(ev.embed_url)
             self.proxy.register(ev.key, self.channels[ev.key])  # playable as soon as the stream starts
+            added = True
             p(f"Found - {ev.title} ({ev.sport}, {ev.kickoff.strftime('%Y-%m-%d %H:%M UTC')})", colours.OKGREEN, otype.REGULAR)
+        if added:
+            self.save_state()
         if not found:
             p("No matching events listed", colours.WARNING, otype.REGULAR)
 
@@ -163,6 +218,8 @@ class Collector:
             del self.events[key]
             self.channels.pop(key, None)
             self.proxy.unregister(key)
+        if expired:
+            self.save_state()
 
     def cleanup(self, now: datetime.datetime):
         """Periodic housekeeping for a process that runs for months: purge old log entries and stale images."""
@@ -289,6 +346,8 @@ def run(argv: list):
         proxy.enable_admin(Admin(collector, proxy, args.admin_token))
         where = "with the admin token" if args.admin_token else "from this machine only (set --admin-token to allow others)"
         p(f"Admin panel: {proxy.document_url('admin')}  ({where})", colours.OKCYAN, otype.REGULAR)
+    if not args.once:
+        collector.load_state(datetime.datetime.now(UTC))
     try:
         while True:
             now = datetime.datetime.now(UTC)

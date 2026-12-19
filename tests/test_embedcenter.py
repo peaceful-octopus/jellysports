@@ -39,9 +39,19 @@ class DecodeSegmentTests(unittest.TestCase):
         ts = make_ts(10)
         self.assertEqual(ec.decode_segment(make_png(ts)), ts)
 
-    def test_bad_magic(self):
-        with self.assertRaises(ValueError):
-            ec.decode_segment(make_png(make_ts(), magic=b"NOTMAGIC"))
+    def test_prefix_is_ignored(self):
+        ts = make_ts()
+        self.assertEqual(ec.decode_segment(make_png(ts, magic=b"\x34\xe3\x77\xb2\x74\xc2\xac\x11")), ts)
+
+    def test_not_gzip_data(self):
+        body = b"\x00" * 64
+        payload = b"TIKTIKPX" + struct.pack(">I", len(body)) + body
+        payload += b"\x00" * (-len(payload) % 192)
+        img = Image.frombytes("RGB", (64, len(payload) // 192), payload)
+        out = io.BytesIO()
+        img.save(out, format="PNG")
+        with self.assertRaisesRegex(ValueError, "not gzip data"):
+            ec.decode_segment(out.getvalue())
 
     def test_length_beyond_pixels(self):
         with self.assertRaises(ValueError):

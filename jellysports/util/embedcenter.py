@@ -4,7 +4,8 @@ Client for the embedcenter.st delivery chain behind streamec.st embeds. No brows
     embed page  -> iframe hls_co.php?stream=<name>
     &grant=1    -> URL of a JSON segment index on the CDN
     index JSON  -> segments {id, sn, cc, duration, pts, url}, refreshed about every 2 s
-    segment URL -> PNG whose pixels hold "TIKTIKPX" + u32 length + gzip(MPEG-TS)
+    segment URL -> PNG whose pixels hold 8 bytes (formerly the constant "TIKTIKPX", now random per segment)
+                   + u32 big-endian length + gzip(MPEG-TS)
 """
 import collections
 import io
@@ -25,7 +26,6 @@ EMBED_ORIGIN = "https://embedcenter.st"
 EMBED_REFERER = "https://streamec.st/"
 TIMEOUT = (5, 15)
 
-MAGIC = b"TIKTIKPX"
 MAX_PNG = 10_240_000
 MAX_TS = 8_388_560
 GRANT_TTL = 2.5 * 3600   # the site's own player renews its grant after ~3 h
@@ -55,13 +55,14 @@ def decode_segment(png: bytes) -> bytes:
     img = Image.open(io.BytesIO(png))
     img.load()
     pixels = img.convert("RGB").tobytes()
-    if pixels[:8] != MAGIC:
-        raise ValueError("Unexpected segment header")
     (length,) = struct.unpack(">I", pixels[8:12])
     if not 0 < length <= len(pixels) - 12:
         raise ValueError("Bad segment length")
     inflater = zlib.decompressobj(31)
-    ts = inflater.decompress(pixels[12:12 + length], MAX_TS + 1)
+    try:
+        ts = inflater.decompress(pixels[12:12 + length], MAX_TS + 1)
+    except zlib.error as e:
+        raise ValueError(f"Segment is not gzip data: {e}") from e
     if len(ts) > MAX_TS:
         raise ValueError("Decoded segment too large")
     if len(ts) < 376 or len(ts) % 188 or ts[0::188] != b"\x47" * (len(ts) // 188):

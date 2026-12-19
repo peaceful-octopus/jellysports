@@ -132,6 +132,9 @@ class Channel:
         self._index: Optional[dict] = None
         self._index_at = 0.0
         self._recent: "collections.OrderedDict[str, str]" = collections.OrderedDict()
+        # Counters for the admin panel (wall-clock times, so they can be shown to people).
+        self.stats = {"grants": 0, "index_ok": 0, "index_errors": 0, "not_live": 0,
+                      "last_ok": None, "last_error": None, "last_error_at": None}
 
     def _grant(self):
         page = self._session.get(self.page_url, headers={"Referer": EMBED_REFERER}, timeout=TIMEOUT)
@@ -148,6 +151,7 @@ class Channel:
         if urlsplit(url).scheme != "https":
             raise ChannelError("Grant returned no usable URL")
         self._index_url, self._granted_at = url, time.monotonic()
+        self.stats["grants"] += 1
 
     def _fetch_index(self) -> dict:
         for attempt in (1, 2):
@@ -161,6 +165,8 @@ class Channel:
             if resp.status_code in (401, 403) and attempt == 1:
                 self._index_url = None  # grant expired or revoked: get a new one once
                 continue
+            if resp.status_code == 503:  # the CDN has no index for this stream (yet, or any more)
+                raise ChannelError("Stream not published (503)")
             raise ChannelError(f"Index request failed ({resp.status_code})")
         raise ChannelError("Index request failed")
 
@@ -170,11 +176,21 @@ class Channel:
             if self._index is not None and time.monotonic() - self._index_at < max_age:
                 return self._index
             try:
-                index = self._fetch_index()
-            except requests.RequestException as e:
-                raise ChannelError(f"Network error: {e}") from e
-            except ValueError as e:
-                raise ChannelError(f"Bad response: {e}") from e
+                try:
+                    index = self._fetch_index()
+                except requests.RequestException as e:
+                    raise ChannelError(f"Network error: {e}") from e
+                except ValueError as e:
+                    raise ChannelError(f"Bad response: {e}") from e
+            except NotLive:
+                self.stats["not_live"] += 1
+                raise
+            except ChannelError as e:
+                self.stats["index_errors"] += 1
+                self.stats["last_error"], self.stats["last_error_at"] = str(e), time.time()
+                raise
+            self.stats["index_ok"] += 1
+            self.stats["last_ok"] = time.time()
             self._index, self._index_at = index, time.monotonic()
             for e in index["entries"]:
                 self._recent[e["id"]] = e["url"]
@@ -189,3 +205,20 @@ class Channel:
 
     def playlist(self, segment_uri) -> str:
         return build_playlist(self.index(), segment_uri)
+
+    def describe(self) -> dict:
+        """Snapshot of this channel's state for the admin panel."""
+        with self._lock:
+            index = self._index
+            return dict(
+                self.stats,
+                page_url=self.page_url,
+                granted_age=round(time.monotonic() - self._granted_at) if self._index_url else None,
+                index_age=round(time.monotonic() - self._index_at, 1) if index else None,
+                segments=len(index["entries"]) if index else 0,
+                target_duration=index["target"] if index else None,
+                window=round(sum(e["duration"] for e in index["entries"]), 1) if index else 0,
+                first_sn=index["entries"][0]["sn"] if index else None,
+                last_sn=index["entries"][-1]["sn"] if index else None,
+                remembered=len(self._recent),
+            )

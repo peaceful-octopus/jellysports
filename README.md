@@ -64,6 +64,9 @@ Useful options:
 | `--interval SEC` | Seconds between checks (30) |
 | `-n`, `--channel-number N` | Number channels `N.1`, `N.2`, ... in kickoff order so they sit at a chosen position in a guide with other channels (default: no numbers) |
 | `--proxy-host`, `--proxy-port` | Where the stream proxy listens (default `127.0.0.1:8099`; use `0.0.0.0` to serve other machines) |
+| `--admin-token TOKEN` | Password for the admin panel (default `$JELLYSPORTS_ADMIN_TOKEN`). Without one, the panel only answers requests from the machine Jellysports runs on |
+| `--log-retention HOURS` | How long the admin panel keeps log lines and request records (default 24) |
+| `--no-admin` | Turn the admin panel off |
 | `--public-url URL` | Address players use to reach the proxy (default `http://localhost:8099`) |
 | `--site URL` | Listing site, in case the domain changes |
 | `-v` / `-q` | Verbose / errors only |
@@ -100,6 +103,22 @@ Once the path has been defined and the settings have been updated, you can check
 `Home > Live TV > Channels (at the top)`
 
 !['Dashboard'](https://i.ibb.co/yS5ycS6/Screen-Shot-2022-01-11-at-11-08-08-AM.png)
+
+## Admin panel
+
+The proxy serves a debugging page at `http://<host>:8099/admin`. It shows:
+
+- **Overview**: uptime, events tracked, streams on air, active viewers, request and error counts, segment cache hit rate, the state of the last event listing fetch, and the age of the playlist and guide files.
+- **Events**: every tracked event with its kickoff, state (on air, in playlist, site says live, being checked), check count and last result. Buttons recheck an event now, probe its upstream stream (fetches the index and shows the generated HLS playlist and channel counters) or copy its stream URL.
+- **Requests**: the last 300 requests to the proxy with client, status, size and duration.
+- **Logs**: the last 2000 log lines, including debug lines that are hidden on the console without `-v`.
+- **Config**: the effective settings.
+
+Buttons on the Overview tab refresh the event listing, recheck all events and rewrite the playlist and guide.
+
+Access: set `--admin-token` (or `JELLYSPORTS_ADMIN_TOKEN`). The browser then asks for a login through HTTP Basic authentication: enter any user name and the token as the password. Basic authentication sends the token with every request without encryption, so put the proxy behind HTTPS if it is reachable outside a trusted network. Without a token, only requests from the machine itself are served, so inside Docker the panel needs a token. The page shows data from an unauthenticated network port, so use a long random token and do not expose the port to the internet. Data is kept in memory and cleared on restart.
+
+Housekeeping for long-running instances: log lines and request records are limited to 2000 and 300 entries and are dropped after `--log-retention` hours (default 24). Event images of events that are gone are deleted after 7 days. Channels of expired events are released. Console output is not rotated by Jellysports; `docker-compose.yml` limits Docker's own copy to 3 files of 10 MB, and `docker run` needs `--log-opt max-size=10m --log-opt max-file=3` for the same.
 
 ## Tests
 

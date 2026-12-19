@@ -1,6 +1,8 @@
 import os
 import traceback
 
+from .telemetry import TELEMETRY
+
 
 class otype:
     ERROR = '-'
@@ -27,7 +29,13 @@ def check_verbosity(t: str = otype.DEBUG):
     return (not (t == otype.DEBUG and verbosity == "1") and no_verbosity == "1") or t == otype.ERROR
 
 
+def _record(s, t: str, err: Exception = None) -> None:
+    """Keep every message for the admin panel, whatever the console verbosity."""
+    TELEMETRY.log(t, f"{s}: {err}" if err else s)
+
+
 def p(s, c: str = "", t: str = otype.DEBUG, err: Exception = None) -> None:
+    _record(s, t, err)
     if check_verbosity(t):
         print(f"{c}[{t}]{colours.ENDC} {s}", flush=True)
     if err and os.environ.get("verbosity") == "0" and os.environ.get("no_verbosity") != "0":
@@ -35,10 +43,12 @@ def p(s, c: str = "", t: str = otype.DEBUG, err: Exception = None) -> None:
 
 
 def pind(s, c: str = "", t: str = otype.DEBUG) -> None:
+    _record(s, t)
     if check_verbosity(t):
         print(f"{c}---> [{t}]{colours.ENDC} {s}", flush=True)
 
 
 def pind2(s, c: str = "", t: str = otype.DEBUG) -> None:
+    _record(s, t)
     if check_verbosity(t):
         print(f"{c}------> [{t}]{colours.ENDC} {s}", flush=True)

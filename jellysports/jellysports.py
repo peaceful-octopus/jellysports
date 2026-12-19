@@ -2,16 +2,19 @@ import argparse
 import datetime
 import os
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 from typing import Dict, List, Optional
 
 from .util import game_info
+from .util.admin import Admin
 from .util.embedcenter import Channel, ChannelError, NotLive
 from .util.listing import DEFAULT_SITE, ListingClient, ListingError, matches_filter
 from .util.logos import LogoCache
 from .util.models import Event
 from .util.pretty_print import *
+from .util.telemetry import TELEMETRY
 from .util.proxy import StreamProxy
 
 VERSION = "2.0.0"
@@ -24,6 +27,9 @@ KEEP_AFTER_KICKOFF = datetime.timedelta(hours=5)
 LISTING_REFRESH = datetime.timedelta(minutes=5)
 # How often a channel already in the output is checked to still have a stream.
 RECHECK_INTERVAL = datetime.timedelta(minutes=2)
+# Event images of events that are gone are deleted after this long; the check runs this often.
+IMAGE_RETENTION = datetime.timedelta(days=7)
+CLEANUP_INTERVAL = datetime.timedelta(hours=1)
 
 
 def header():
@@ -53,6 +59,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--proxy-host", default="127.0.0.1", help="interface the stream proxy listens on (use 0.0.0.0 to serve other machines)")
     ap.add_argument("--proxy-port", type=int, default=8099)
     ap.add_argument("--public-url", help="base URL players use to reach the proxy (default http://localhost:<proxy-port>)")
+    ap.add_argument("--admin-token", default=os.environ.get("JELLYSPORTS_ADMIN_TOKEN"), metavar="TOKEN",
+                    help="password for the admin panel at /admin (default: $JELLYSPORTS_ADMIN_TOKEN). Without one, "
+                         "the panel only answers requests from this machine")
+    ap.add_argument("--log-retention", type=float, default=24, metavar="HOURS",
+                    help="how long the admin panel keeps log lines and request records (default 24)")
+    ap.add_argument("--no-admin", action="store_true", help="turn the admin panel off")
     ap.add_argument("-v", "--verbose", action="store_true", help="show debug output")
     ap.add_argument("-q", "--quiet", action="store_true", help="only show errors")
     return ap
@@ -71,14 +83,27 @@ class Collector:
         self.channels: Dict[str, Channel] = {}
         self.last_listing: Optional[datetime.datetime] = None
         self.written: Optional[tuple] = None  # keys of the channels in the files on disk
+        self.wake = threading.Event()         # set to end the wait between cycles early
+        self.force_listing = False
+        self.last_cleanup: Optional[datetime.datetime] = None
+        self.listing_status = {"runs": 0, "errors": 0, "last_ok": None, "last_error": None, "last_error_at": None,
+                               "last_count": None, "last_matched": None, "last_seconds": None}
 
     def refresh_listing(self, now: datetime.datetime):
         p("COLLECTING EVENT LISTING", colours.HEADER, otype.REGULAR)
+        st, began = self.listing_status, time.monotonic()
+        st["runs"] += 1
+        self.force_listing = False
         try:
-            found = [e for e in self.listing.fetch() if matches_filter(e, self.args.league)]
+            fetched = self.listing.fetch()
+            found = [e for e in fetched if matches_filter(e, self.args.league)]
         except ListingError as e:
+            st.update(errors=st["errors"] + 1, last_error=str(e), last_error_at=time.time(),
+                      last_seconds=round(time.monotonic() - began, 1))
             p(f"Could not load the event listing: {e}", colours.FAIL, otype.ERROR)
             return
+        st.update(last_ok=time.time(), last_count=len(fetched), last_matched=len(found),
+                  last_seconds=round(time.monotonic() - began, 1))
         self.last_listing = now
         for ev in found:
             known = self.events.get(ev.key)
@@ -93,6 +118,8 @@ class Collector:
             p("No matching events listed", colours.WARNING, otype.REGULAR)
 
     def _due(self, ev: Event, now: datetime.datetime) -> bool:
+        if ev.force:
+            return True
         if ev.ready:
             # A channel that was playable can go off air; look again now and then.
             return not self.args.once and now - ev.checked_at >= RECHECK_INTERVAL
@@ -110,19 +137,22 @@ class Collector:
             if not self._due(ev, now):
                 continue
             ev.attempts += 1
-            ev.checked_at = now
+            ev.checked_at, ev.force = now, False
             channel = self.channels[ev.key]
             p(f"Checking {ev.title}", colours.WARNING, otype.REGULAR)
             try:
                 channel.index(max_age=0)
                 channel.playlist(lambda sid: sid)  # the index must also yield a playable playlist
             except NotLive:
+                ev.last_status = "Not live" if not ev.ready else "Went off air"
                 pind2("Not live" if not ev.ready else "Stream went off air, removing channel", colours.WARNING, otype.DEBUG)
                 ev.ready = False
                 continue
             except ChannelError as e:
+                ev.last_status = f"Not available: {e}"
                 pind2(f"Not available: {e}", colours.WARNING, otype.DEBUG)
                 continue
+            ev.last_status = "Live"
             if ev.ready:
                 continue
             ev.ready = ev.was_live = True
@@ -132,6 +162,33 @@ class Collector:
         for key in expired:
             del self.events[key]
             self.channels.pop(key, None)
+            self.proxy.unregister(key)
+
+    def cleanup(self, now: datetime.datetime):
+        """Periodic housekeeping for a process that runs for months: purge old log entries and stale images."""
+        if self.last_cleanup and now - self.last_cleanup < CLEANUP_INTERVAL:
+            return
+        self.last_cleanup = now
+        TELEMETRY.retention = self.args.log_retention * 3600
+        TELEMETRY.purge()
+        cutoff = now.timestamp() - IMAGE_RETENTION.total_seconds()
+        removed = 0
+        try:
+            names = os.listdir(self.images)
+        except OSError:
+            return
+        for name in names:
+            if not name.endswith(".jpg") or name[:-4] in self.events:
+                continue
+            path = os.path.join(self.images, name)
+            try:
+                if os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+                    removed += 1
+            except OSError:
+                pass
+        if removed:
+            p(f"Removed {removed} old event image(s)", colours.HEADER, otype.DEBUG)
 
     def _image(self, ev: Event) -> Optional[str]:
         try:
@@ -228,17 +285,23 @@ def run(argv: list):
 
     listing = ListingClient(args.site)
     collector = Collector(args, proxy, listing)
+    if not args.no_admin:
+        proxy.enable_admin(Admin(collector, proxy, args.admin_token))
+        where = "with the admin token" if args.admin_token else "from this machine only (set --admin-token to allow others)"
+        p(f"Admin panel: {proxy.document_url('admin')}  ({where})", colours.OKCYAN, otype.REGULAR)
     try:
         while True:
             now = datetime.datetime.now(UTC)
-            if collector.last_listing is None or now - collector.last_listing >= LISTING_REFRESH:
+            if collector.force_listing or collector.last_listing is None or now - collector.last_listing >= LISTING_REFRESH:
                 collector.refresh_listing(now)
             collector.poll(now)
+            collector.cleanup(now)
             if collector.needs_write(now) or not os.path.isfile(os.path.join(collector.docs, "jellysports.m3u")):
                 collector.write(now)
             if args.once:
                 break
-            time.sleep(args.interval)
+            collector.wake.wait(args.interval)
+            collector.wake.clear()
     except KeyboardInterrupt:
         pass
     finally:

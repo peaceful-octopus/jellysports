@@ -22,3 +22,5 @@ class Event:
     image_tried: bool = False
     checked_at: datetime.datetime = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
     image: Optional[str] = None
+    last_status: str = ""         # outcome of the latest check, for the admin panel
+    force: bool = False           # check at the next cycle whatever the kickoff time says

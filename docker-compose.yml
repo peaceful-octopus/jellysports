@@ -1,0 +1,69 @@
+# Sample setup: Jellysports plus a Jellyfin server that reads its playlist and guide.
+#
+#   docker compose up -d
+#
+# Then in Jellyfin: Dashboard > Live TV > Tuner Devices (+) > M3U Tuner, with the file or URL
+#   http://jellysports:8099/jellysports.m3u
+# and Dashboard > Live TV > TV Guide Data Providers (+) > XMLTV, with the file or URL
+#   http://jellysports:8099/jellysports.xml
+#
+# Already running Jellyfin elsewhere? Delete the jellyfin service, change --public-url to an address
+# your Jellyfin server can reach (for example http://192.168.1.20:8099) and publish the port below.
+
+services:
+  jellysports:
+    image: ghcr.io/peaceful-octopus/jellysports:latest
+    restart: unless-stopped
+    # Docker keeps container output forever by default; rotate it.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      JELLYSPORTS_ADMIN_TOKEN: ${JELLYSPORTS_ADMIN_TOKEN:-}
+    command:
+      - python3
+      - -m
+      - jellysports
+      - run
+      - -o
+      - /jellysports/output
+      - --proxy-host
+      - 0.0.0.0
+      # Address that players use to reach the proxy. It is written into the playlist, so it has to
+      # work from the Jellyfin container: the service name does when both share this network.
+      - --public-url
+      - http://jellysports:8099
+      # Admin panel at http://<host>:8099/admin. Inside Docker it needs a token; set JELLYSPORTS_ADMIN_TOKEN
+      # (for example in a .env file) or pass --admin-token. Without one the panel stays unreachable.
+      # Leave out for all sports. Repeatable; matches sport, league or title (case-insensitive).
+      # - --league
+      # - nba
+      # - --league
+      # - nhl
+      # Start looking for streams this many minutes before kickoff (default 5).
+      # - --lead
+      # - "30"
+    ports:
+      # Optional: lets you open the playlist and guide URLs from a browser on the host.
+      # Anyone who can reach this port can read the playlist and watch the streams.
+      - "8099:8099"
+    volumes:
+      # Playlist, guide, event images and the team logo cache.
+      - ./output:/jellysports/output
+
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    restart: unless-stopped
+    ports:
+      - "8096:8096"
+    volumes:
+      - jellyfin-config:/config
+      - jellyfin-cache:/cache
+    depends_on:
+      - jellysports
+
+volumes:
+  jellyfin-config:
+  jellyfin-cache:
